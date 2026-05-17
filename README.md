@@ -373,7 +373,25 @@ python run_all.py --phase app
 python run_all.py --phase app --interface streamlit
 ```
 
-### 7.3 自定义启动
+### 7.3 直接启动 GUI
+
+```powershell
+# 默认启动（Gradio + MobileNetV2）
+python src/app.py
+
+# 指定模型
+python src/app.py --model resnet18
+
+# 指定自定义权重文件
+python src/app.py --weights outputs/models/mobilenet_v2_best.pth
+
+# 使用 Streamlit 界面
+python src/app.py --interface streamlit
+```
+
+浏览器自动打开 `http://localhost:7860`，上传图片即可识别。
+
+### 7.4 Python API 启动
 
 ```python
 from app import run_app
