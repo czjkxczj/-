@@ -1,0 +1,14 @@
+{
+  "timestamp": "20260515_131556",
+  "experiment": "classifier_resnet18",
+  "config": {
+    "model": "resnet18",
+    "epochs": "30",
+    "lr": "0.001",
+    "batch_size": "32"
+  },
+  "metrics": {
+    "best_acc": 94.96021220159152,
+    "train_time": "11m 35s"
+  }
+}

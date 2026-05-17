@@ -1,0 +1,14 @@
+{
+  "timestamp": "20260515_124034",
+  "experiment": "classifier_mobilenet_v2",
+  "config": {
+    "model": "mobilenet_v2",
+    "epochs": "2",
+    "lr": "0.001",
+    "batch_size": "32"
+  },
+  "metrics": {
+    "best_acc": 87.0026525198939,
+    "train_time": "54s"
+  }
+}
