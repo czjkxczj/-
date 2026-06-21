@@ -4,12 +4,103 @@ import sys
 import numpy as np
 import cv2
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from torchvision import transforms
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from config import DEVICE, NUM_CLASSES, CLASS_NAMES, IMG_SIZE, MODEL_DIR
-from train_classifier import build_classifier
+from train_classifier import build_classifier, load_classifier_weights
+
+
+# ─── 温度缩放 ─────────────────────────────────────────
+class TemperatureScaler:
+    """用验证集学习一个温度参数 T，校准 softmax 概率"""
+    def __init__(self, T=1.0):
+        self.T = torch.tensor(T, requires_grad=True)
+
+    def scale(self, logits):
+        return logits / self.T
+
+    def fit(self, logits_list, targets_list, max_iter=100, lr=0.01):
+        """最小化负对数似然来学习温度"""
+        optimizer = torch.optim.LBFGS([self.T], lr=lr, max_iter=max_iter)
+        nll_loss = nn.CrossEntropyLoss()
+
+        def closure():
+            optimizer.zero_grad()
+            total_loss = 0
+            for logits, targets in zip(logits_list, targets_list):
+                scaled = self.scale(logits)
+                total_loss += nll_loss(scaled, targets)
+            total_loss /= len(logits_list)
+            total_loss.backward()
+            return total_loss
+
+        optimizer.step(closure)
+        return self.T.item()
+
+
+def estimate_uncertainty(probs: torch.Tensor) -> dict:
+    """估计预测不确定性
+
+    Returns:
+        confidence: 最大概率
+        entropy: 信息熵（越高越不确定）
+        margin: 最大概率与第二大概率的差值
+    """
+    top2_probs, _ = torch.topk(probs, 2, dim=1)
+    confidence = top2_probs[0, 0].item()
+    entropy = -torch.sum(probs * torch.log(probs + 1e-12), dim=1)[0].item()
+    margin = (top2_probs[0, 0] - top2_probs[0, 1]).item()
+    return {
+        "confidence": confidence,
+        "entropy": entropy,
+        "margin": margin,
+    }
+
+
+# 归一化最大熵（用于 5 类）
+_MAX_ENTROPY = -np.log(1.0 / 5.0)  # ≈ 1.609
+
+
+# ─── 测试时增强 (TTA) ────────────────────────────────
+_TTA_TRANSFORMS = [
+    lambda img: img,                                     # 原图
+    lambda img: cv2.flip(img, 1),                        # 水平翻转
+    lambda img: cv2.flip(img, 0),                        # 垂直翻转
+    lambda img: cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE),# 旋转90°
+    lambda img: cv2.rotate(img, cv2.ROTATE_90_COUNTERCLOCKWISE),  # 旋转-90°
+]
+
+
+def tta_predict(classifier, image, confidence_threshold=0.0):
+    """测试时增强：对同一张图做多种变换后投票，提升泛化准确率"""
+    if isinstance(image, str):
+        img = cv2.imread(image)
+        img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    else:
+        img = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+
+    all_probs = []
+    for aug_fn in _TTA_TRANSFORMS:
+        aug_img = aug_fn(img)
+        tensor = classifier.transform(aug_img).unsqueeze(0).to(classifier.device)
+        with torch.no_grad():
+            output = classifier.model(tensor)
+            probs = F.softmax(output, dim=1)
+            all_probs.append(probs.cpu().numpy())
+
+    # 平均概率
+    avg_probs = np.mean(all_probs, axis=0).squeeze()
+    pred_idx = np.argmax(avg_probs)
+    confidence = float(avg_probs[pred_idx])
+    class_name = CLASS_NAMES[pred_idx]
+
+    if confidence < confidence_threshold:
+        class_name = "unknown"
+
+    return class_name, confidence
 
 
 class WasteClassifier:
@@ -29,7 +120,7 @@ class WasteClassifier:
             state_dict = torch.load(model_path, map_location=self.device)
             if "model_state_dict" in state_dict:
                 state_dict = state_dict["model_state_dict"]
-            self.model.load_state_dict(state_dict, strict=False)
+            load_classifier_weights(self.model, state_dict, strict=False)
         self.model.to(self.device)
         self.model.eval()
 
@@ -40,11 +131,12 @@ class WasteClassifier:
             transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
         ])
 
-    def predict(self, image):
+    def predict(self, image, confidence_threshold=0.0):
         """单张图片推理
 
         Args:
             image: 文件路径 (str) 或 numpy array (H, W, 3) BGR
+            confidence_threshold: 置信度阈值，低于此值返回 "unknown"
 
         Returns:
             (class_name, confidence): 类别名称和置信度
@@ -67,6 +159,10 @@ class WasteClassifier:
         class_name = CLASS_NAMES[pred_idx.item()]
         confidence_val = confidence.item()
 
+        # 置信度阈值检测 —— 低置信度 = 非库内垃圾
+        if confidence_val < confidence_threshold:
+            return "unknown", confidence_val
+
         return class_name, confidence_val
 
     def predict_batch(self, images):
@@ -84,7 +180,7 @@ class WasteClassifier:
         return results
 
     def predict_topk(self, image, k=3):
-        """Top-K 预测"""
+        """Top-K 预测 + 不确定性"""
         if isinstance(image, str):
             img = cv2.imread(image)
             img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
@@ -104,7 +200,9 @@ class WasteClassifier:
             conf = topk_probs[0][i].item()
             results.append((class_name, conf))
 
-        return results
+        uncertainty = estimate_uncertainty(probs)
+
+        return results, uncertainty
 
 
 class CameraClassifier:
@@ -121,37 +219,56 @@ class CameraClassifier:
             raise RuntimeError(f"无法打开摄像头 {camera_id}")
         print(f"摄像头 {camera_id} 已打开，按 'q' 退出")
 
-    def run_frame(self):
-        """处理一帧"""
+    def run_frame(self, confidence_threshold=0.0):
+        """处理一帧
+
+        Returns:
+            (frame, label, confidence, uncertainty_dict)
+        """
         if self.cap is None:
             raise RuntimeError("请先调用 start()")
 
         ret, frame = self.cap.read()
         if not ret:
-            return None, None, None
+            return None, None, None, {}
 
-        label, conf = self.classifier.predict(frame)
-        return frame, label, conf
+        label, conf = self.classifier.predict(frame, confidence_threshold=confidence_threshold)
+        _, uncertainty = self.classifier.predict_topk(frame, k=3)
+        return frame, label, conf, uncertainty
 
-    def run_loop(self):
+    def run_loop(self, confidence_threshold=0.0):
         """摄像头实时推理循环"""
         self.start()
 
+        unknown_count = 0
+        total_count = 0
+
         while True:
-            frame, label, conf = self.run_frame()
+            frame, label, conf, uncertainty = self.run_frame(confidence_threshold=confidence_threshold)
 
             if frame is not None:
-                # 绘制结果
+                total_count += 1
+                if label == "unknown":
+                    unknown_count += 1
+
                 display = frame.copy()
+                color = (0, 0, 255) if label == "unknown" else (0, 255, 0)
                 text = f"{label}: {conf:.2%}"
                 cv2.putText(display, text, (10, 30), cv2.FONT_HERSHEY_SIMPLEX,
-                            1.0, (0, 255, 0), 2)
-                cv2.imshow("Waste Classification", display)
+                            1.0, color, 2)
+                # 显示不确定度
+                ent = uncertainty.get("entropy", 0)
+                cv2.putText(display, f"entropy: {ent:.3f}", (10, 60),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 1)
+                cv2.imshow("Waste Classification - 按 q 退出", display)
 
             if cv2.waitKey(1) & 0xFF == ord("q"):
                 break
 
         self.stop()
+        if total_count > 0:
+            print(f"摄像头识别结束: 共 {total_count} 帧, "
+                  f"未知垃圾 {unknown_count} 帧 ({unknown_count/total_count:.1%})")
 
     def stop(self):
         """释放摄像头"""
@@ -179,10 +296,11 @@ def demo_inference():
         cam.run_loop()
     elif args.image:
         if args.topk > 1:
-            results = classifier.predict_topk(args.image, k=args.topk)
+            results, uncertainty = classifier.predict_topk(args.image, k=args.topk)
             print(f"\n图片: {args.image}")
             for i, (label, conf) in enumerate(results):
                 print(f"  Top-{i+1}: {label} ({conf:.2%})")
+            print(f"  不确定性 - 熵: {uncertainty['entropy']:.4f}, 概率差: {uncertainty['margin']:.4f}")
         else:
             label, conf = classifier.predict(args.image)
             print(f"\n图片: {args.image}")

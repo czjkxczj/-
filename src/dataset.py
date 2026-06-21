@@ -108,28 +108,49 @@ class ImageFolderDataset(Dataset):
 
 
 def get_transforms(mode="train", img_size=IMG_SIZE):
-    """获取数据变换管道
+    """获取数据变换管道（增强版 —— 提升泛化能力）
 
     Args:
         mode: "train" | "val" | "test"
         img_size: 目标图片尺寸
     """
+    # 共用标准化
+    normalize = transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+
     if mode == "train":
+        # ★ 更强的训练增强：RandAugment + 更丰富的几何/颜色变换
+        try:
+            from torchvision.transforms import v2
+            # torchvision >= 0.15 可用 v2 版本
+            return v2.Compose([
+                v2.ToImage(),
+                v2.RandomResizedCrop(img_size, scale=(0.7, 1.0), antialias=True),
+                v2.RandomHorizontalFlip(p=0.5),
+                v2.RandomVerticalFlip(p=0.2),
+                v2.RandAugment(num_ops=2, magnitude=9),
+                v2.ToDtype(torch.float32, scale=True),
+                normalize,
+            ])
+        except (ImportError, AttributeError):
+            pass
+
+        # 退而求其次：标准 torchvision 增强（加强版）
         return transforms.Compose([
             transforms.ToPILImage(),
-            transforms.RandomResizedCrop(img_size, scale=(0.8, 1.0)),
+            transforms.RandomResizedCrop(img_size, scale=(0.7, 1.0)),
             transforms.RandomHorizontalFlip(p=0.5),
-            transforms.RandomVerticalFlip(p=0.3),
-            transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.1),
+            transforms.RandomVerticalFlip(p=0.2),
+            transforms.RandomRotation(degrees=20),
+            transforms.ColorJitter(brightness=0.3, contrast=0.3, saturation=0.3, hue=0.15),
             transforms.ToTensor(),
-            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+            normalize,
         ])
     else:
         return transforms.Compose([
             transforms.ToPILImage(),
             transforms.Resize((img_size, img_size)),
             transforms.ToTensor(),
-            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+            normalize,
         ])
 
 

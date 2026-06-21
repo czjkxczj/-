@@ -1,40 +1,128 @@
-"""垃圾分类识别 GUI —— 环境检测 + 数据预处理 + 图片识别 + 模型训练 + 模型优化 + 目标检测"""
+"""垃圾分类识别 GUI —— 图片识别 + 摄像头识别 + 模型训练 + 模型优化 + 环境检测"""
 import sys
 import os
 import time
 import threading
 import queue
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(_SCRIPT_DIR, "src"))
+os.chdir(_SCRIPT_DIR)
 
-import gradio as gr
-import torch
-import torch.nn as nn
-import torch.optim as optim
-from torch.optim.lr_scheduler import CosineAnnealingLR, StepLR, ReduceLROnPlateau
-from config import CLASS_NAMES, CLASSIFIER_MODELS, SPLITS_DIR, EPOCHS, DEVICE, WEIGHT_DECAY
-from config import RAW_DIR, PROCESSED_DIR, MODEL_DIR, LOG_DIR, FIGURE_DIR, IMG_SIZE, NUM_CLASSES
-from inference import WasteClassifier
-from dataset import create_dataloaders
-from train_classifier import build_classifier, train_one_epoch, validate, evaluate_model
-from utils import AverageMeter, accuracy, compute_metrics, format_time
+
+# ─── Windows DLL 加载防中断导入 ───────────────────────
+# Windows Defender / 杀软扫描 DLL 时可能引发 KeyboardInterrupt，
+# 这里做有限重试，每次重试前清理 sys.modules 中已加载的部分。
+def _safe_import(import_cb, module_names, max_retry=3):
+    """安全导入：捕获 KeyboardInterrupt，清理模块缓存后重试"""
+    for attempt in range(1, max_retry + 1):
+        try:
+            import_cb()
+            return True
+        except KeyboardInterrupt:
+            print(f"  [!] 导入被中断 (重试 {attempt}/{max_retry})...")
+            # 清理部分导入的模块
+            for mod_name in list(sys.modules):
+                if any(mod_name.startswith(n) for n in module_names):
+                    del sys.modules[mod_name]
+            time.sleep(0.5)
+            continue
+    # 最后一次尝试不带 try，让异常自然传播
+    print(f"  [✗] 导入失败 ({max_retry} 次重试后)")
+    import_cb()
+    return True
+
+
+# ─── 全部模块导入（用 global 声明使顶层可用） ──
+def _import_all():
+    global torch, nn, optim, CosineAnnealingLR, StepLR, ReduceLROnPlateau
+    global gr, WasteClassifier, estimate_uncertainty, _MAX_ENTROPY
+    global create_dataloaders, build_classifier, train_one_epoch, validate, evaluate_model, load_classifier_weights
+    global AverageMeter, accuracy, compute_metrics, format_time
+    global CLASS_NAMES, CLASSIFIER_MODELS, SPLITS_DIR, EPOCHS, DEVICE, WEIGHT_DECAY
+    global RAW_DIR, PROCESSED_DIR, MODEL_DIR, LOG_DIR, FIGURE_DIR, IMG_SIZE, NUM_CLASSES
+
+    import torch
+    import torch.nn as nn
+    import torch.optim as optim
+    from torch.optim.lr_scheduler import CosineAnnealingLR, StepLR, ReduceLROnPlateau
+
+    import gradio as gr
+    from config import CLASS_NAMES, CLASSIFIER_MODELS, SPLITS_DIR, EPOCHS, DEVICE, WEIGHT_DECAY
+    from config import RAW_DIR, PROCESSED_DIR, MODEL_DIR, LOG_DIR, FIGURE_DIR, IMG_SIZE, NUM_CLASSES
+    from inference import WasteClassifier, estimate_uncertainty, _MAX_ENTROPY
+    from dataset import create_dataloaders
+    from train_classifier import build_classifier, train_one_epoch, validate, evaluate_model, load_classifier_weights
+    from utils import AverageMeter, accuracy, compute_metrics, format_time
+
+
+# torch 和 gradio 涉及 DLL 加载，分组重试
+_safe_import(
+    lambda: [__import__('torch'), __import__('torch.nn')],
+    module_names=['torch'],
+    max_retry=3,
+)
+_safe_import(
+    lambda: _import_all(),
+    module_names=['torch', 'gradio', 'fastapi', 'pydantic', 'uvicorn', 'starlette',
+                  'config', 'inference', 'dataset', 'train_classifier', 'utils'],
+    max_retry=3,
+)
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 MODEL_DIR = os.path.join(ROOT, "outputs", "models")
 os.makedirs(MODEL_DIR, exist_ok=True)
 
+# 清理旧 epoch 快照文件（只保留 _best.pth）
+for _f in os.listdir(MODEL_DIR):
+    if _f.endswith(".pth") and "_best" not in _f and "_final" not in _f:
+        try:
+            os.remove(os.path.join(MODEL_DIR, _f))
+            print(f"清理旧快照: {_f}")
+        except Exception:
+            pass
+
 
 def get_trained_models():
+    """获取所有已训练模型，只显示 _best.pth，附带最高准确率"""
     models = []
     if not os.path.isdir(MODEL_DIR):
         return models
-    for f in sorted(os.listdir(MODEL_DIR)):
-        if f.endswith(("_best.pth", "_final.pth")):
-            name = f.replace("_best.pth", "").replace("_final.pth", "")
-            path = os.path.join(MODEL_DIR, f)
-            size_mb = os.path.getsize(path) / (1024 * 1024)
-            models.append((f"{name} ({size_mb:.1f}MB)", path))
+    for f in sorted(os.listdir(MODEL_DIR), reverse=True):
+        if not f.endswith("_best.pth"):
+            continue
+        path = os.path.join(MODEL_DIR, f)
+        size_mb = os.path.getsize(path) / (1024 * 1024)
+        extra = ""
+        try:
+            ckpt = torch.load(path, map_location="cpu")
+            if "best_acc" in ckpt:
+                extra = f" {ckpt['best_acc']:.1f}%"
+        except Exception:
+            pass
+        name = f.replace("_best.pth", "")
+        models.append((f"{name} [🏆 {extra}] ({size_mb:.1f}MB)" if extra else f"{name} ({size_mb:.1f}MB)", path))
     return models
+
+
+def extract_model_name(model_label, model_choices_list):
+    """从下拉列表文本或模型路径中提取纯模型架构名（如 resnet50 / mobilenet_v2）"""
+    import re
+    # 根据 label 找 path
+    path = None
+    for name, p in model_choices_list:
+        if name == model_label:
+            path = p
+            break
+    if path:
+        fname = os.path.basename(path)
+        for suffix in ["_best.pth", "_final.pth", ".pth"]:
+            fname = fname.replace(suffix, "")
+        fname = re.sub(r'_epoch\d+_.*', '', fname)
+        return fname, path
+    # 兜底：从 label 文本提取
+    raw = model_label.split(" (")[0].split(" Acc")[0].replace(" [best]", "")
+    return raw, None
 
 
 # ══════════════════════════════════════════
@@ -107,98 +195,7 @@ def build_env_tab():
 
 
 # ══════════════════════════════════════════
-#  Tab 2: 数据预处理
-# ══════════════════════════════════════════
-def build_preprocess_tab():
-    from data_preprocessing import clean_dataset, split_dataset, generate_augmentation_samples
-
-    with gr.Column():
-        gr.Markdown("## 数据预处理")
-
-        with gr.Row():
-            input_dir = gr.Textbox(label="原始数据目录", value=os.path.join(RAW_DIR, "trashnet"))
-            img_size_sl = gr.Slider(minimum=64, maximum=512, value=IMG_SIZE, step=32, label="统一尺寸")
-
-        with gr.Row():
-            train_ratio_sl = gr.Slider(minimum=0.5, maximum=0.9, value=0.7, step=0.05, label="训练集比例")
-            val_ratio_sl = gr.Slider(minimum=0.05, maximum=0.3, value=0.15, step=0.05, label="验证集比例")
-
-        with gr.Row():
-            clean_btn = gr.Button("A1: 清洗数据集", variant="secondary")
-            split_btn = gr.Button("A4: 划分数据集", variant="secondary")
-            aug_btn = gr.Button("A5: 生成增强样本", variant="secondary")
-            full_preprocess_btn = gr.Button("一键预处理全部", variant="primary")
-
-        preprocess_log = gr.Textbox(label="预处理日志", lines=18, max_lines=30, autoscroll=True)
-
-    def run_clean(data_dir, size):
-        try:
-            cleaned = os.path.join(PROCESSED_DIR, "cleaned")
-            clean_dataset(data_dir, cleaned, img_size=int(size))
-            return f"清洗完成 → {cleaned}\n请用该目录进行「划分数据集」"
-        except Exception as e:
-            return f"清洗失败: {e}"
-
-    def run_split(data_dir, train_r, val_r):
-        try:
-            cleaned = os.path.join(PROCESSED_DIR, "cleaned")
-            if not os.path.isdir(cleaned):
-                return "请先执行「A1 清洗数据集」，确保清洗后的数据存在"
-            test_r = round(1.0 - train_r - val_r, 2)
-            if test_r <= 0:
-                return f"训练+验证比例超过 1.0 (当前 {train_r + val_r})，请调整"
-            split_dataset(cleaned, SPLITS_DIR, train_ratio=train_r, val_ratio=val_r, test_ratio=test_r)
-            return f"划分完成 → {SPLITS_DIR}"
-        except Exception as e:
-            return f"划分失败: {e}"
-
-    def run_aug():
-        try:
-            train_sample = os.path.join(SPLITS_DIR, "train")
-            if not os.path.isdir(train_sample):
-                return "请先执行「A4 划分数据集」"
-            vis_dir = os.path.join(FIGURE_DIR, "augmentation_samples")
-            generate_augmentation_samples(train_sample, vis_dir)
-            return f"增强样本已保存 → {vis_dir}"
-        except Exception as e:
-            return f"生成增强样本失败: {e}"
-
-    def run_full_pipeline(data_dir, size, train_r, val_r):
-        lines = []
-        try:
-            cleaned = os.path.join(PROCESSED_DIR, "cleaned")
-            lines.append(f"[A1] 清洗: {data_dir} → {cleaned}")
-            clean_dataset(data_dir, cleaned, img_size=int(size))
-            lines.append("[A1] 完成")
-
-            test_r = round(1.0 - train_r - val_r, 2)
-            if test_r <= 0:
-                lines.append("[A4] 错误: 比例之和超过 1.0")
-                return "\n".join(lines)
-            lines.append(f"[A4] 划分: train={train_r} val={val_r} test={test_r}")
-            split_dataset(cleaned, SPLITS_DIR, train_ratio=train_r, val_ratio=val_r, test_ratio=test_r)
-            lines.append(f"[A4] 完成 → {SPLITS_DIR}")
-
-            train_sample = os.path.join(SPLITS_DIR, "train")
-            vis_dir = os.path.join(FIGURE_DIR, "augmentation_samples")
-            generate_augmentation_samples(train_sample, vis_dir)
-            lines.append(f"[A5] 增强样本 → {vis_dir}")
-
-            lines.append("全部预处理完成！可前往「模型训练」页开始训练")
-        except Exception as e:
-            lines.append(f"预处理出错: {e}")
-        return "\n".join(lines)
-
-    clean_btn.click(fn=run_clean, inputs=[input_dir, img_size_sl], outputs=[preprocess_log])
-    split_btn.click(fn=run_split, inputs=[input_dir, train_ratio_sl, val_ratio_sl], outputs=[preprocess_log])
-    aug_btn.click(fn=run_aug, outputs=[preprocess_log])
-    full_preprocess_btn.click(fn=run_full_pipeline,
-                               inputs=[input_dir, img_size_sl, train_ratio_sl, val_ratio_sl],
-                               outputs=[preprocess_log])
-
-
-# ══════════════════════════════════════════
-#  Tab 3: 图片识别
+#  Tab 2: 图片识别
 # ══════════════════════════════════════════
 def build_inference_tab():
     model_choices = get_trained_models()
@@ -212,6 +209,11 @@ def build_inference_tab():
             label="选择模型",
         )
 
+        conf_threshold = gr.Slider(
+            minimum=0.0, maximum=1.0, value=0.5, step=0.05,
+            label="置信度阈值 (低于此值显示为「未知垃圾」)"
+        )
+
         with gr.Row():
             with gr.Column(scale=1):
                 input_img = gr.Image(label="上传图片", type="numpy")
@@ -220,44 +222,278 @@ def build_inference_tab():
                 output_img = gr.Image(label="识别结果", type="numpy")
                 output_text = gr.Markdown("等待上传图片...")
 
-    def classify(image, model_label):
+    def classify(image, model_label, threshold):
         if image is None:
             return None, "请上传一张图片"
         if model_label == "无已训练模型":
             return None, "请先训练模型"
 
-        model_path = None
-        for name, path in model_choices:
-            if name == model_label:
-                model_path = path
-                break
-
-        model_name = model_label.split(" (")[0] if model_label else "mobilenet_v2"
+        model_name, model_path = extract_model_name(model_label, model_choices)
         classifier = WasteClassifier(model_name, model_path)
 
         start = time.time()
-        label, conf = classifier.predict(image)
-        top3 = classifier.predict_topk(image, k=3)
+        # ★★ 带阈值推理 ★★
+        label, conf = classifier.predict(image, confidence_threshold=threshold)
+        top3, uncertainty = classifier.predict_topk(image, k=3)
         elapsed = (time.time() - start) * 1000
 
         import cv2
         display = image.copy()
         h, w = display.shape[:2]
-        cv2.putText(display, f"{label.upper()} {conf:.1%}", (10, 35),
-                   cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 255, 0), 2)
-        cv2.rectangle(display, (0, 0), (w, h), (0, 255, 0), 4)
 
-        text = f"### {label.upper()}  —  {conf:.2%}\n\n推理耗时: {elapsed:.0f} ms\n\n---\n\n**Top-3:**\n"
+        is_unknown = label == "unknown"
+        color = (0, 0, 255) if is_unknown else (0, 255, 0)
+        display_label = "❓ 未知垃圾" if is_unknown else label.upper()
+
+        cv2.putText(display, f"{display_label} {conf:.1%}", (10, 35),
+                   cv2.FONT_HERSHEY_SIMPLEX, 1.2, color, 2)
+        cv2.rectangle(display, (0, 0), (w, h), color, 4)
+
+        text = f"### {display_label}  —  {conf:.2%}\n\n推理耗时: {elapsed:.0f} ms\n\n"
+        text += f"**不确定性指标:**\n"
+        text += f"- 信息熵: {uncertainty['entropy']:.4f} / {_MAX_ENTROPY:.4f}\n"
+        text += f"- 概率间距: {uncertainty['margin']:.4f}\n"
+        ent_pct = min(uncertainty['entropy'] / _MAX_ENTROPY * 100, 100)
+        if ent_pct > 70:
+            text += f"- ⚠️ 高不确定性（熵占比 {ent_pct:.0f}%），可能是未见过的垃圾\n"
+        text += "\n---\n\n**Top-3:**\n"
         for i, (cls, c) in enumerate(top3):
             bar = "█" * int(c * 20) + "░" * (20 - int(c * 20))
             text += f"{i+1}. **{cls}**: {bar} {c:.2%}\n"
 
         return display, text
 
-    submit_btn.click(fn=classify, inputs=[input_img, model_dropdown], outputs=[output_img, output_text])
+    submit_btn.click(fn=classify,
+                     inputs=[input_img, model_dropdown, conf_threshold],
+                     outputs=[output_img, output_text])
 
     gr.Markdown("---\n### 支持类别")
     gr.Dataframe(headers=["类别", "英文"], value=[[c, c] for c in CLASS_NAMES], interactive=False)
+
+
+# ══════════════════════════════════════════
+#  Tab 3.5: 摄像头识别（新增）
+# ══════════════════════════════════════════
+def build_camera_tab():
+    model_choices = get_trained_models()
+
+    with gr.Column():
+        gr.Markdown("## 📷 实时摄像头识别")
+        gr.Markdown("打开摄像头实时识别垃圾，低置信度自动标记为「未知垃圾」")
+
+        with gr.Row():
+            cam_model_dd = gr.Dropdown(
+                choices=[m[0] for m in model_choices] if model_choices else ["无已训练模型"],
+                value=model_choices[0][0] if model_choices else "无已训练模型",
+                label="选择模型",
+                scale=2,
+            )
+            cam_threshold = gr.Slider(
+                minimum=0.0, maximum=1.0, value=0.5, step=0.05,
+                label="置信度阈值", scale=1,
+            )
+
+        with gr.Row():
+            cam_id = gr.Number(value=0, label="摄像头编号 (0=默认)", minimum=0, maximum=10, step=1, scale=1)
+            test_cam_btn = gr.Button("📷 检测摄像头", variant="secondary", scale=1)
+
+        with gr.Row():
+            start_cam_btn = gr.Button("▶ 打开摄像头", variant="primary", size="lg")
+            stop_cam_btn = gr.Button("⏹ 关闭摄像头", variant="stop")
+
+        cam_output = gr.Image(label="摄像头画面", height=480, type="numpy")
+        cam_info = gr.Markdown("点击「打开摄像头」开始实时识别")
+
+    # 摄像头状态（用全局变量保持跨函数状态）
+    _camera_state = {"cap": None, "active": False, "fps": 0.0}
+
+    def camera_worker(model_label, threshold, camera_id, log_queue):
+        """在独立线程中运行摄像头循环"""
+        import cv2  # 线程内导入，避免模块级导入冲突
+        try:
+            # 处理无模型情况
+            if model_label == "无已训练模型" or not model_choices:
+                log_queue.put("__ERROR__请先训练一个模型")
+                _camera_state["active"] = False
+                return
+
+            model_name_clean, model_path = extract_model_name(model_label, model_choices)
+            if not model_path:
+                # 尝试用第一个可用模型
+                if model_choices:
+                    model_path = model_choices[0][1]
+                    model_name_clean = model_choices[0][0].split(" [")[0]
+                else:
+                    log_queue.put("__ERROR__没有可用模型，请先训练")
+                    _camera_state["active"] = False
+                    return
+
+            classifier = WasteClassifier(model_name_clean, model_path)
+            log_queue.put(("info", "", f"正在打开摄像头 #{camera_id}..."))
+            cap = cv2.VideoCapture(int(camera_id))
+            if not cap.isOpened():
+                _camera_state["active"] = False
+                log_queue.put("__ERROR__无法打开摄像头")
+                return
+
+            _camera_state["cap"] = cap
+            # 重要：摄像头已就绪，允许主循环开始读取帧
+            _camera_state["active"] = True
+
+            # ★ 实时优化：不每帧推理，跳帧只更新标签，画面保持流畅 ★
+            _last_label = "等待识别..."
+            _last_conf = 0.0
+            _last_is_unknown = False
+            skip_counter = 0
+            SKIP_N = 3      # 每 3 帧推理一次，其余帧直接显示上次结果
+
+            frame_count = 0
+            fps_timer = time.time()
+
+            while _camera_state["active"]:
+                ret, frame = cap.read()
+                if not ret:
+                    continue
+
+                skip_counter += 1
+                do_inference = (skip_counter % SKIP_N == 0)
+
+                if do_inference:
+                    # 推理（慢操作）
+                    frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    label, conf = classifier.predict(frame_rgb, confidence_threshold=threshold)
+                    _last_label = label
+                    _last_conf = conf
+                    _last_is_unknown = (label == "unknown")
+                else:
+                    label = _last_label
+                    conf = _last_conf
+
+                # 画框（每帧都画，用上次分类结果）
+                is_unknown = (label == "unknown") or _last_is_unknown
+                color = (0, 0, 255) if is_unknown else (0, 255, 0)
+                display_label = "❓ unknown" if is_unknown else label.upper()
+                cv2.putText(frame, f"{display_label} {conf:.1%}", (10, 35),
+                            cv2.FONT_HERSHEY_SIMPLEX, 1.3, color, 2)
+                cv2.rectangle(frame, (0, 0), (frame.shape[1], frame.shape[0]), color, 4)
+
+                # FPS 统计
+                frame_count += 1
+                if frame_count >= 10:
+                    elapsed = time.time() - fps_timer
+                    _camera_state["fps"] = frame_count / elapsed
+                    frame_count = 0
+                    fps_timer = time.time()
+
+                cv2.putText(frame, f"FPS: {_camera_state['fps']:.1f}", (10, frame.shape[0] - 10),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 1)
+
+                # 发帧到主线程（颜色转换一次）
+                frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                log_queue.put(("frame", frame_rgb,
+                               f"{display_label} {conf:.1%} | {_camera_state['fps']:.1f} FPS"))
+
+            cap.release()
+            _camera_state["cap"] = None
+            log_queue.put("__DONE__")
+        except Exception as e:
+            log_queue.put(f"__ERROR__{e}")
+
+    def test_camera(camera_id):
+        """测试摄像头是否能打开"""
+        try:
+            import cv2
+            cap = cv2.VideoCapture(int(camera_id))
+            if cap.isOpened():
+                ret, frame = cap.read()
+                cap.release()
+                if ret:
+                    h, w = frame.shape[:2]
+                    return f"✅ 摄像头 #{camera_id} 正常 (分辨率 {w}x{h})"
+                return f"❌ 摄像头 #{camera_id} 可打开但无法读取画面"
+            return f"❌ 摄像头 #{camera_id} 无法打开\n请检查: 1)摄像头是否被其他程序占用 2)试试编号 0/1/2"
+        except Exception as e:
+            return f"❌ 摄像头检测出错: {e}"
+
+    def start_camera(model_name, threshold, camera_id):
+        if _camera_state["active"]:
+            return None, "摄像头已运行中"
+
+        # ★★★ 先设 active=True，再启线程，避免竞态条件 ★★★
+        _camera_state["active"] = True
+        q = queue.Queue()
+        t = threading.Thread(target=camera_worker, args=(model_name, threshold, camera_id, q), daemon=True)
+        t.start()
+
+        # 逐帧读取并 yield 给 Gradio
+        last_frame = None
+        last_info = "正在启动摄像头..."
+        # 等一会儿让摄像头打开
+        for _ in range(20):  # 最多等 1 秒
+            try:
+                msg = q.get(timeout=0.05)
+                if isinstance(msg, tuple) and msg[0] == "info":
+                    last_info = msg[2]
+                elif msg.startswith("__ERROR__"):
+                    _camera_state["active"] = False
+                    last_info = msg.replace("__ERROR__", "❌ 错误: ")
+                    yield last_frame, last_info
+                    return
+            except Exception:
+                pass
+            if _camera_state["active"] and _camera_state.get("cap"):
+                break
+
+        # 如果等了 1 秒摄像头还没就绪，提示错误
+        if not _camera_state.get("cap") and _camera_state["active"]:
+            # 检查 worker 线程是否还活着
+            if not t.is_alive():
+                _camera_state["active"] = False
+                yield last_frame, "❌ 摄像头线程已退出，请检查错误信息"
+                return
+
+        while _camera_state["active"]:
+            try:
+                msg = q.get(timeout=0.05)
+                if msg is None:
+                    continue
+                if isinstance(msg, tuple) and msg[0] == "frame":
+                    last_frame = msg[1]
+                    last_info = msg[2]
+                elif isinstance(msg, tuple) and msg[0] == "info":
+                    last_info = msg[2]
+                elif msg == "__DONE__":
+                    _camera_state["active"] = False
+                elif msg.startswith("__ERROR__"):
+                    last_info = msg.replace("__ERROR__", "❌ 错误: ")
+                    _camera_state["active"] = False
+            except Exception:
+                pass
+            yield last_frame, last_info
+
+        yield last_frame, "摄像头已关闭"
+
+    def stop_camera():
+        _camera_state["active"] = False
+        if _camera_state["cap"]:
+            _camera_state["cap"].release()
+            _camera_state["cap"] = None
+        return None, "摄像头已关闭"
+
+    start_cam_btn.click(
+        fn=start_camera,
+        inputs=[cam_model_dd, cam_threshold, cam_id],
+        outputs=[cam_output, cam_info],
+    )
+    stop_cam_btn.click(
+        fn=stop_camera,
+        outputs=[cam_output, cam_info],
+    )
+    test_cam_btn.click(
+        fn=test_camera,
+        inputs=[cam_id],
+        outputs=[cam_info],
+    )
 
 
 # ══════════════════════════════════════════
@@ -273,6 +509,18 @@ def build_training_tab():
             lr_sl = gr.Slider(minimum=1e-5, maximum=1e-2, value=1e-3, step=1e-4, label="学习率")
             batch_sl = gr.Slider(minimum=4, maximum=128, value=64, step=4, label="批次大小")
 
+        with gr.Accordion("⚡ 泛化优化选项", open=False):
+            gr.Markdown("**小数据场景下（如 TrashNet 仅 ~2500 张），以下设置可显著提升模型对真实新图片的泛化能力**")
+            with gr.Row():
+                freeze_backbone_cb = gr.Checkbox(
+                    label="冻结骨干网络（仅训练分类头，小数据集防过拟合）", value=False)
+                dropout_sl = gr.Slider(
+                    minimum=0.0, maximum=0.7, value=0.3, step=0.05,
+                    label="Dropout 比例（随机丢弃防过拟合）")
+            with gr.Row():
+                use_tta_cb = gr.Checkbox(
+                    label="测试时增强 TTA（推理时多图变换投票，提精度但慢~3倍）", value=False)
+
         with gr.Row():
             start_btn = gr.Button("开始训练", variant="primary", size="lg")
             stop_btn = gr.Button("停止训练", variant="stop")
@@ -287,24 +535,47 @@ def build_training_tab():
 
     train_state = {"stop": False, "thread": None}
 
-    def _train_thread(model_name, epochs, lr, batch_size, log_queue):
+    def _load_baseline_acc(model_name):
+        """加载磁盘上已有 best 模型的准确率，作为本次训练的基准"""
+        best_path = os.path.join(MODEL_DIR, f"{model_name}_best.pth")
+        if os.path.exists(best_path):
+            try:
+                ckpt = torch.load(best_path, map_location="cpu")
+                if "best_acc" in ckpt:
+                    return ckpt["best_acc"]
+            except Exception:
+                pass
+        return 0.0
+
+    def get_best_path(model_name):
+        return os.path.join(MODEL_DIR, f"{model_name}_best.pth")
+
+    def _train_thread(model_name, epochs, lr, batch_size, dropout_rate, freeze_backbone, log_queue):
         try:
             loaders = create_dataloaders(SPLITS_DIR, batch_size=int(batch_size), num_workers=0)
             train_loader = loaders.get("train")
             val_loader = loaders.get("val")
             if not train_loader or not val_loader:
-                log_queue.put("错误: 请先前往「数据预处理」页完成数据集划分")
+                log_queue.put("错误: 未找到训练/验证数据集 (data/splits/train, data/splits/val)")
                 log_queue.put("__DONE__")
                 return
 
-            model = build_classifier(model_name)
-            criterion = nn.CrossEntropyLoss()
+            model = build_classifier(model_name, dropout=dropout_rate)
+            log_queue.put(f"模型: {model_name} | Dropout={dropout_rate} | 冻结骨干={freeze_backbone}")
+            # ★ Label Smoothing 提升泛化能力 + 冻结骨干防过拟合
+            if freeze_backbone:
+                from train_classifier import freeze_backbone as _freeze
+                _freeze(model, model_name)
+            criterion = nn.CrossEntropyLoss(label_smoothing=0.1)
             optimizer = optim.Adam(model.parameters(), lr=float(lr), weight_decay=WEIGHT_DECAY)
             scheduler = CosineAnnealingLR(optimizer, T_max=int(epochs))
             scaler = torch.amp.GradScaler()
 
             train_start = time.time()
-            best_acc = 0.0
+            # ★★★ 关键修复：从磁盘加载已有模型精度作为基准，避免新模型覆盖旧的更好模型 ★★★
+            best_acc = _load_baseline_acc(model_name)
+            if best_acc > 0:
+                log_queue.put(f"检测到已有最佳模型 (Acc={best_acc:.2f}%)，将以此为基准")
             patience = 0
 
             for epoch in range(1, int(epochs) + 1):
@@ -362,10 +633,11 @@ def build_training_tab():
                 if val_acc.avg > best_acc:
                     best_acc = val_acc.avg
                     patience = 0
-                    save_path = os.path.join(MODEL_DIR, f"{model_name}_best.pth")
+                    # ★ 只保存最高准确率的模型，覆盖旧的 best
+                    save_path = get_best_path(model_name)
                     torch.save({"epoch": epoch, "model_state_dict": model.state_dict(),
                                 "best_acc": best_acc, "metrics": m}, save_path)
-                    msg += f"  ★ 最佳模型已保存 ({best_acc:.2f}%)"
+                    msg += f"  ★ 新最高准确率: {best_acc:.2f}%"
                 else:
                     patience += 1
 
@@ -388,10 +660,13 @@ def build_training_tab():
             log_queue.put(f"训练出错: {e}")
             log_queue.put("__DONE__")
 
-    def start_training(model, epochs, lr, bs):
+    def start_training(model, epochs, lr, bs, dropout_rate, freeze_backbone):
         train_state["stop"] = False
         q = queue.Queue()
-        t = threading.Thread(target=_train_thread, args=(model, epochs, lr, bs, q), daemon=True)
+        t = threading.Thread(
+            target=_train_thread,
+            args=(model, epochs, lr, bs, dropout_rate, freeze_backbone, q),
+            daemon=True)
         train_state["thread"] = t
         t.start()
 
@@ -424,14 +699,12 @@ def build_training_tab():
             if not test_loader:
                 return "错误: 未找到测试集，请先执行数据预处理中的「划分数据集」"
 
-            model = build_classifier(model_name)
+            model = build_classifier(model_name, dropout=0.0)
             best_path = os.path.join(MODEL_DIR, f"{model_name}_best.pth")
             if os.path.exists(best_path):
                 ckpt = torch.load(best_path, map_location=DEVICE)
-                if "model_state_dict" in ckpt:
-                    model.load_state_dict(ckpt["model_state_dict"])
-                else:
-                    model.load_state_dict(ckpt)
+                state_dict = ckpt.get("model_state_dict", ckpt)
+                load_classifier_weights(model, state_dict, strict=False)
                 model.eval()
 
                 from sklearn.metrics import classification_report
@@ -452,11 +725,15 @@ def build_training_tab():
         except Exception as e:
             return f"评估出错: {e}"
 
-    start_btn.click(fn=start_training, inputs=[model_dd, epochs_sl, lr_sl, batch_sl],
+    start_btn.click(fn=start_training,
+                    inputs=[model_dd, epochs_sl, lr_sl, batch_sl, dropout_sl, freeze_backbone_cb],
                     outputs=[status_box, log_box])
     stop_btn.click(fn=stop_training, outputs=[status_box])
     eval_btn.click(fn=evaluate_on_test, inputs=[eval_model_dd], outputs=[eval_output])
 
+    gr.Markdown(
+        "---\n**当前训练配置:** Label Smoothing=0.1  |  增强: RandomResizedCrop+Flip+Rotation+ColorJitter  |  调度: CosineAnnealing  |  Dropout+冻结骨干可选"
+    )
     gr.Markdown("---\n### 模型对比")
     gr.Dataframe(
         headers=["模型", "参数量", "说明"],
@@ -567,127 +844,27 @@ def build_optimize_tab():
     export_btn.click(fn=run_export, inputs=[export_model_dd], outputs=[export_output])
 
 
-# ══════════════════════════════════════════
-#  Tab 6: 目标检测 (YOLO)
-# ══════════════════════════════════════════
-def build_detect_tab():
-    with gr.Column():
-        gr.Markdown("## YOLO 目标检测训练")
-
-        with gr.Row():
-            yolo_model_dd = gr.Dropdown(
-                choices=["yolov8n.pt", "yolov8s.pt", "yolov8m.pt", "yolov8l.pt"],
-                value="yolov8n.pt", label="YOLO 模型")
-            yolo_epochs_sl = gr.Slider(minimum=10, maximum=200, value=50, step=10, label="训练轮数")
-            yolo_size_sl = gr.Slider(minimum=320, maximum=1280, value=640, step=32, label="图片尺寸")
-
-        with gr.Row():
-            yolo_data_dir = gr.Textbox(label="数据目录 (YOLO 格式)", value=os.path.join(PROCESSED_DIR, "cleaned"))
-            yolo_create_btn = gr.Button("创建数据集配置", variant="secondary")
-
-        with gr.Row():
-            yolo_train_btn = gr.Button("开始训练 YOLO", variant="primary", size="lg")
-            yolo_stop_btn = gr.Button("停止训练", variant="stop")
-
-        yolo_status = gr.Textbox(label="训练状态", value="等待开始...", lines=1)
-        yolo_log = gr.Textbox(label="训练日志", lines=18, max_lines=30, autoscroll=True)
-
-    yolo_state = {"stop": False}
-
-    def create_yolo_config(data_dir):
-        try:
-            from train_detector import create_yolo_dataset
-            yaml_path = create_yolo_dataset(data_dir)
-            return f"配置文件已创建: {yaml_path}"
-        except Exception as e:
-            return f"创建配置失败: {e}"
-
-    def train_yolo_thread(model_name, epochs, imgsz, data_dir, log_queue):
-        try:
-            from ultralytics import YOLO
-            from train_detector import create_yolo_dataset
-
-            yaml_path = create_yolo_dataset(data_dir)
-            log_queue.put(f"配置文件: {yaml_path}")
-
-            model = YOLO(model_name)
-            log_queue.put(f"加载模型: {model_name}")
-
-            results = model.train(
-                data=yaml_path,
-                epochs=int(epochs),
-                imgsz=int(imgsz),
-                batch=16,
-                device=0 if torch.cuda.is_available() else "cpu",
-                project=os.path.join(LOG_DIR, "yolo"),
-                name=f"train_{model_name.replace('.pt', '')}",
-                patience=20,
-                save=True,
-                val=True,
-            )
-            log_queue.put(f"训练完成! mAP50={results.box.map50:.4f}, mAP50-95={results.box.map:.4f}")
-            log_queue.put("__DONE__")
-        except Exception as e:
-            log_queue.put(f"YOLO 训练出错: {e}")
-            log_queue.put("__DONE__")
-
-    def start_yolo(model_name, epochs, imgsz, data_dir):
-        yolo_state["stop"] = False
-        q = queue.Queue()
-        t = threading.Thread(target=train_yolo_thread, args=(model_name, epochs, imgsz, data_dir, q), daemon=True)
-        t.start()
-
-        log_lines = []
-        status = f"{model_name} 训练中..."
-        done = False
-        while not done:
-            try:
-                line = q.get(timeout=1.0)
-                if line == "__DONE__":
-                    done = True
-                    status = f"{model_name} 训练结束"
-                else:
-                    log_lines.append(line)
-                    yield status, "\n".join(log_lines)
-            except queue.Empty:
-                if not t.is_alive():
-                    done = True
-                    status = f"{model_name} 训练结束"
-                yield status, "\n".join(log_lines)
-
-    def stop_yolo():
-        yolo_state["stop"] = True
-        return "已请求停止..."
-
-    yolo_create_btn.click(fn=create_yolo_config, inputs=[yolo_data_dir], outputs=[yolo_log])
-    yolo_train_btn.click(fn=start_yolo, inputs=[yolo_model_dd, yolo_epochs_sl, yolo_size_sl, yolo_data_dir],
-                          outputs=[yolo_status, yolo_log])
-    yolo_stop_btn.click(fn=stop_yolo, outputs=[yolo_status])
-
 
 # ══════════════════════════════════════════
-#  主界面
+#  主界面（简化版）
 # ══════════════════════════════════════════
 with gr.Blocks(title="垃圾分类识别系统") as app:
-    gr.Markdown("# 垃圾分类识别系统\n基于深度学习的垃圾分类识别 —— 一站式管理：环境检测、数据预处理、图片识别、模型训练、模型优化、目标检测")
+    gr.Markdown("# ♻️ 垃圾分类识别系统\n上传图片或使用摄像头实时识别垃圾类别，支持模型训练与优化")
 
-    with gr.Tab("环境检测"):
-        build_env_tab()
-
-    with gr.Tab("数据预处理"):
-        build_preprocess_tab()
-
-    with gr.Tab("图片识别"):
+    with gr.Tab("📷 图片识别"):
         build_inference_tab()
 
-    with gr.Tab("模型训练"):
+    with gr.Tab("🎥 摄像头识别"):
+        build_camera_tab()
+
+    with gr.Tab("⚙️ 模型训练"):
         build_training_tab()
 
-    with gr.Tab("模型优化"):
+    with gr.Tab("📊 模型优化"):
         build_optimize_tab()
 
-    with gr.Tab("目标检测"):
-        build_detect_tab()
+    with gr.Tab("🔍 环境检测"):
+        build_env_tab()
 
 if __name__ == "__main__":
     import os as _os
@@ -695,19 +872,31 @@ if __name__ == "__main__":
 
 
     # 自动清理上次残留的端口占用
-    import subprocess as _sp, platform as _pf
+    import subprocess as _sp, platform as _pf, socket as _socket
     _PORT = 7861
-    if _pf.system() == "Windows":
-        _r = _sp.run(f'netstat -ano | findstr "LISTENING" | findstr ":{_PORT}"',
-                     shell=True, capture_output=True, text=True)
-        if _r.stdout.strip():
-            _pid = _r.stdout.strip().split()[-1]
-            _sp.run(f"taskkill //F //PID {_pid}", shell=True, capture_output=True)
-            print(f"已释放端口 {_PORT}")
-    else:
-        _r = _sp.run(f"lsof -ti:{_PORT}", shell=True, capture_output=True, text=True)
-        if _r.stdout.strip():
-            _sp.run(f"kill -9 {_r.stdout.strip()}", shell=True)
+
+    # 先检查端口是否真的被占用
+    _port_in_use = False
+    with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as _s:
+        _port_in_use = (_s.connect_ex(('127.0.0.1', _PORT)) == 0)
+
+    if _port_in_use:
+        if _pf.system() == "Windows":
+            _r = _sp.run(f'netstat -ano | findstr "LISTENING" | findstr ":{_PORT}"',
+                         shell=True, capture_output=True, text=True)
+            if _r.stdout.strip():
+                for _line in _r.stdout.strip().splitlines():
+                    _parts = _line.strip().split()
+                    if _parts:
+                        _pid = _parts[-1]
+                        _sp.run(f"taskkill /F /PID {_pid}", shell=True,
+                                capture_output=True, text=True)
+                        print(f"已终止进程 PID {_pid}，释放端口 {_PORT}")
+        else:
+            _r = _sp.run(f"lsof -ti:{_PORT}", shell=True, capture_output=True, text=True)
+            if _r.stdout.strip():
+                _sp.run(f"kill -9 {_r.stdout.strip()}", shell=True)
+        time.sleep(1)  # 给系统时间释放端口
 
     print("启动垃圾分类识别 GUI ...")
     print(f"浏览器打开 http://127.0.0.1:{_PORT}")

@@ -19,38 +19,113 @@ from dataset import create_dataloaders
 from utils import AverageMeter, accuracy, compute_metrics, format_time, log_experiment
 
 
-def build_classifier(model_name="resnet18", num_classes=NUM_CLASSES, pretrained=True):
+def _make_classifier(in_features, num_classes, dropout):
+    """统一构造分类头，无论 dropout 是否为 0 都保持相同结构 (Sequential)
+
+    这样 state_dict 的 key 永远形如 fc.1.weight / classifier.1.1.weight，
+    避免训练(含 dropout)和推理(无 dropout)时 key 不一致导致权重加载失败。
+    nn.Dropout(0) 在 eval 模式下等价于恒等映射。
+    """
+    return nn.Sequential(
+        nn.Dropout(dropout),
+        nn.Linear(in_features, num_classes),
+    )
+
+
+def build_classifier(model_name="resnet18", num_classes=NUM_CLASSES, pretrained=True, dropout=0.0):
     """构建分类模型
 
     Args:
         model_name: resnet18 | resnet50 | mobilenet_v2 | shufflenet_v2_x1_0
         num_classes: 输出类别数
         pretrained: 是否加载预训练权重
+        dropout: 分类头 dropout 比例（>0 可提升泛化）
     """
     if model_name == "resnet18":
         model = models.resnet18(weights="IMAGENET1K_V1" if pretrained else None)
-        in_features = model.fc.in_features
-        model.fc = nn.Linear(in_features, num_classes)
+        model.fc = _make_classifier(model.fc.in_features, num_classes, dropout)
     elif model_name == "resnet50":
         model = models.resnet50(weights="IMAGENET1K_V2" if pretrained else None)
-        in_features = model.fc.in_features
-        model.fc = nn.Linear(in_features, num_classes)
+        model.fc = _make_classifier(model.fc.in_features, num_classes, dropout)
     elif model_name == "mobilenet_v2":
         model = models.mobilenet_v2(weights="IMAGENET1K_V2" if pretrained else None)
-        in_features = model.classifier[1].in_features
-        model.classifier[1] = nn.Linear(in_features, num_classes)
+        model.classifier[1] = _make_classifier(model.classifier[1].in_features, num_classes, dropout)
     elif model_name == "shufflenet_v2_x1_0":
         model = models.shufflenet_v2_x1_0(weights="IMAGENET1K_V1" if pretrained else None)
-        in_features = model.fc.in_features
-        model.fc = nn.Linear(in_features, num_classes)
+        model.fc = _make_classifier(model.fc.in_features, num_classes, dropout)
     elif model_name == "efficientnet_b0":
         model = models.efficientnet_b0(weights="IMAGENET1K_V1" if pretrained else None)
-        in_features = model.classifier[1].in_features
-        model.classifier[1] = nn.Linear(in_features, num_classes)
+        model.classifier[1] = _make_classifier(model.classifier[1].in_features, num_classes, dropout)
     else:
         raise ValueError(f"不支持的模型: {model_name}")
 
     return model.to(DEVICE)
+
+
+def load_classifier_weights(model, state_dict, strict=True):
+    """加载权重，兼容旧版 checkpoint（分类头没有 Sequential 包裹的情况）
+
+    旧版 mobilenet_v2 checkpoint 的 key 为 classifier.1.weight，
+    新版统一为 classifier.1.1.weight（始终经过 Sequential 包裹）。
+    此函数自动检测并做 key 映射。
+    """
+    model_sd = model.state_dict()
+    # 检查是否有 key 需要映射
+    need_remap = False
+    for k in state_dict:
+        if k not in model_sd:
+            need_remap = True
+            break
+    if not need_remap:
+        model.load_state_dict(state_dict, strict=strict)
+        return model
+
+    # 尝试映射 key：扁平 key → 带 .1. 的 key
+    remapped = {}
+    for k, v in state_dict.items():
+        if k in model_sd:
+            remapped[k] = v
+        else:
+            # 尝试插入 .1 或 .0 位置
+            parts = k.split('.')
+            found = False
+            # 试各种可能的映射
+            candidates = []
+            # classifier.1.weight → classifier.1.1.weight
+            if len(parts) >= 3 and parts[-2].isdigit():
+                candidates.append('.'.join(parts[:-1] + ['1', parts[-1]]))
+                candidates.append('.'.join(parts[:-1] + ['0', parts[-1]]))
+            # classifier.1.1.weight → classifier.1.weight
+            if len(parts) >= 4 and parts[-2] in ('0', '1'):
+                candidates.append('.'.join(parts[:-2] + [parts[-1]]))
+            for c in candidates:
+                if c in model_sd:
+                    remapped[c] = v
+                    found = True
+                    break
+            if not found:
+                remapped[k] = v  # keep original, will be skipped by strict=False
+
+    model.load_state_dict(remapped, strict=False)
+    return model
+
+
+def freeze_backbone(model, model_name, freeze=True):
+    """冻结骨干网络，只训练分类头（提升小数据泛化）
+
+    使用场景：TrashNet 只有 ~2500 张，冻结预训练 backbone 可防止过拟合
+    """
+    if not freeze:
+        return
+    # 不同模型的分类头命名不同
+    head_params = []
+    for name, param in model.named_parameters():
+        if "fc" in name or "classifier" in name:
+            head_params.append(name)
+            param.requires_grad = True
+        else:
+            param.requires_grad = False
+    print(f"  骨干网络已冻结，仅训练分类头参数: {len(head_params)} 组")
 
 
 def train_one_epoch(model, dataloader, criterion, optimizer, epoch, writer=None):

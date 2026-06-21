@@ -15,7 +15,7 @@ from config import (
     MODEL_DIR, LOG_DIR, FIGURE_DIR, CLASS_NAMES,
 )
 from dataset import create_dataloaders, get_transforms
-from train_classifier import build_classifier, train_one_epoch, validate, evaluate_model
+from train_classifier import build_classifier, load_classifier_weights, train_one_epoch, validate, evaluate_model
 from utils import AverageMeter, accuracy, compute_metrics, format_time, log_experiment
 
 
@@ -183,14 +183,12 @@ def export_model(model_name, checkpoint_path, output_dir=None):
     if output_dir is None:
         output_dir = MODEL_DIR
 
-    model = build_classifier(model_name)
+    model = build_classifier(model_name, dropout=0.0)
     checkpoint = torch.load(checkpoint_path, map_location=DEVICE)
 
     # 兼容不同保存格式
-    if "model_state_dict" in checkpoint:
-        model.load_state_dict(checkpoint["model_state_dict"])
-    else:
-        model.load_state_dict(checkpoint)
+    state_dict = checkpoint.get("model_state_dict", checkpoint)
+    load_classifier_weights(model, state_dict, strict=False)
 
     model.eval()
 
